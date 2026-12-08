@@ -235,17 +235,56 @@ def _upgrade_legacy_model(model: str, agent: str = AGENT_CLAUDE) -> str:
     return m
 
 
+# A task may run its agent through a wrapper command, e.g. inside a container
+# with ``["docker", "exec", "-it", "-w", "<dir>", "<container>"]``. The prefix
+# is argv, never shell text: each entry stays one argument.
+EXEC_PREFIX_MAX_ITEMS = 64
+
+
+def validate_exec_prefix(raw: Any) -> list[str]:
+    """Return a task's ``exec_prefix`` as a list, or raise ``ValueError``.
+
+    ``None`` and ``[]`` mean "no prefix". Anything else must be a list of
+    non-empty strings without NUL, CR or LF - characters that cannot survive
+    the trip through argv and a tmux pane command intact - that encode for
+    exec.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("exec_prefix must be a list of strings")
+    if len(raw) > EXEC_PREFIX_MAX_ITEMS:
+        raise ValueError(f"exec_prefix has at most {EXEC_PREFIX_MAX_ITEMS} entries")
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise ValueError("exec_prefix entries must be non-empty strings")
+        if any(ch in item for ch in "\0\n\r"):
+            raise ValueError("exec_prefix entries must not contain NUL or newline characters")
+        try:
+            item.encode()
+        except UnicodeEncodeError:
+            raise ValueError("exec_prefix entries must be valid text") from None
+    return list(raw)
+
+
 def build_agent_command(
     agent: str,
     model: str = "",
     resume_session_id: str = "",
+    exec_prefix: list[str] | None = None,
 ) -> list[str]:
     """Build the CLI argv that should be exec'd in the tmux pane for *agent*.
 
     - Cursor:  ``agent -f [--model M] [--resume ID]``
     - Claude:  ``claude --model M --dangerously-skip-permissions --effort max [--resume ID]``
     - Codex:   ``codex resume ID`` (resume) or ``codex`` (fresh), optionally with ``-c model=…``
+
+    *exec_prefix* (a task's validated ``exec_prefix``) goes in front unchanged.
     """
+    return [*(exec_prefix or []), *_bare_agent_command(agent, model, resume_session_id)]
+
+
+def _bare_agent_command(agent: str, model: str, resume_session_id: str) -> list[str]:
     agent = normalize_agent(agent)
     if agent == AGENT_CURSOR:
         cmd = ["agent", "-f"]
@@ -556,9 +595,14 @@ class TaskMeta:
     # branched from its source"); worktrees without an entry fall back to
     # ``_detect_base_ref`` (origin/main, ...).
     worktree_bases: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Optional argv put in front of every agent command run in this task's
+    # pane (see validate_exec_prefix). Set at creation only. Kept as stored and
+    # validated at launch, so a hand-edited bad value refuses to start rather
+    # than silently running the agent without its wrapper.
+    exec_prefix: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "slug": self.slug,
             "title": self.title,
             "general_goal": self.general_goal,
@@ -576,6 +620,17 @@ class TaskMeta:
             "worktree_bases": {k: dict(v) for k, v in self.worktree_bases.items()},
             "claude_session_ids": list(self.claude_session_ids),
         }
+        # Only tasks that set a prefix carry the key, so every other task.json
+        # stays exactly as it was before the field existed. Any other stored
+        # value - even a falsy one like "" - is written back as it was, so
+        # the task keeps refusing to start instead of losing its wrapper.
+        if self.exec_prefix != []:
+            data["exec_prefix"] = (
+                list(self.exec_prefix)
+                if isinstance(self.exec_prefix, list)
+                else self.exec_prefix
+            )
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TaskMeta:
@@ -626,6 +681,7 @@ class TaskMeta:
         primary_wt = wts[0] if wts else legacy_wt
         primary_br = brs[0] if brs else legacy_br
         stored_agent = normalize_agent(data.get("agent", AGENT_CLAUDE))
+        raw_prefix = data.get("exec_prefix")
         return cls(
             slug=str(data["slug"]),
             title=str(data.get("title", "")),
@@ -646,6 +702,7 @@ class TaskMeta:
             branches=brs,
             worktree_bases=bases,
             claude_session_ids=sessions,
+            exec_prefix=[] if raw_prefix is None else raw_prefix,
         )
 
 
@@ -724,13 +781,18 @@ def create_task(
     *,
     auto_worktree: bool = True,
     slug: str = "",
+    exec_prefix: list[str] | None = None,
 ) -> TaskMeta:
     """Create a task directory and its metadata.
 
     *slug* overrides the one derived from the title, for callers that need the
     directory name to encode something the title does not - AR prefixes a paper
     task's slug with its studio's so the two group together on disk.
+
+    *exec_prefix* is checked with ``validate_exec_prefix`` before anything is
+    written; a bad one raises ``ValueError``.
     """
+    prefix = validate_exec_prefix(exec_prefix)
     project_root = project_root.resolve()
     base = slugify(slug) if slug else slugify(title)
     slug = ensure_unique_slug(project_root, base)
@@ -754,6 +816,7 @@ def create_task(
         interview_model=interview_model,
         agent=normalize_agent(agent),
         kind=kind,
+        exec_prefix=prefix,
     )
     write_meta(project_root, meta)
     _insert_task_order_front(project_root, meta.slug)

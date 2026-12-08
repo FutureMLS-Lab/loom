@@ -144,6 +144,7 @@ from loom.rud_task import (
     task_worktree_diffs,
     task_worktree_path,
     update_meta,
+    validate_exec_prefix,
     worktree_diff,
     worktree_status,
     write_project_notes,
@@ -835,6 +836,14 @@ class ClaudeRegistry:
         if not td.is_dir():
             return {"ok": False, "error": "Task directory missing"}
 
+        # Every launch below goes through the task's exec_prefix. A stored
+        # value that does not validate refuses the start: running the agent
+        # without the wrapper the task was created with is never the fallback.
+        try:
+            exec_prefix = validate_exec_prefix(meta.exec_prefix)
+        except ValueError as exc:
+            return {"ok": False, "error": f"task.json has an invalid exec_prefix: {exc}"}
+
         # Run the agent inside the worktree when we have one - that's where
         # the user will eventually want /goal (or codex's equivalent) to act.
         cwd = _task_pane_cwd(project_root, slug, meta)
@@ -907,6 +916,7 @@ class ClaudeRegistry:
                     agent,
                     model=selected_model,
                     resume_session_id=resume_session_id,
+                    exec_prefix=exec_prefix,
                 )
                 ok, error = self._launch_agent_in_pane(target, cwd, agent_cmd)
                 if not ok:
@@ -937,6 +947,7 @@ class ClaudeRegistry:
                 agent_cmd = build_agent_command(
                     agent,
                     model=selected_model,
+                    exec_prefix=exec_prefix,
                 )
                 ok, error = self._launch_agent_in_pane(target, cwd, agent_cmd)
                 if not ok:
@@ -1010,6 +1021,7 @@ class ClaudeRegistry:
             agent,
             model=selected_model,
             resume_session_id=resume_session_id,
+            exec_prefix=exec_prefix,
         )
         ok, error = self._launch_agent_in_pane(target, cwd, agent_cmd)
         if not ok:
@@ -1285,7 +1297,15 @@ class ClaudeRegistry:
         cmd = Path((command or "").strip()).name.lower()
         return cmd in {"", "bash", "dash", "fish", "sh", "tmux", "zsh"}
 
-    def _pane_has_agent_process(self, target: str, agent: str) -> bool:
+    def _pane_has_agent_process(
+        self, target: str, agent: str, *, wrapped: bool = False
+    ) -> bool:
+        """Whether the pane's process tree runs *agent*.
+
+        *wrapped* is for tasks with an ``exec_prefix``: the agent may run
+        outside this tree (a container exec client relays to a process in the
+        container), so a process whose argv names the agent counts too.
+        """
         try:
             result = subprocess.run(
                 ["tmux", "display-message", "-p", "-t", target, "#{pane_pid}"],
@@ -1319,6 +1339,10 @@ class ClaudeRegistry:
                 executable = Path(argv[0]).name.lower() if argv else ""
                 if executable in expected:
                     return True
+                if wrapped and any(
+                    Path(arg).name.lower() in expected for arg in argv[1:]
+                ):
+                    return True
                 children_path = (
                     Path("/proc") / str(pid) / "task" / str(pid) / "children"
                 )
@@ -1333,7 +1357,13 @@ class ClaudeRegistry:
         return False
 
     def session_status(
-        self, project_id: str, slug: str, agent: str = AGENT_CURSOR, meta_target: str = ""
+        self,
+        project_id: str,
+        slug: str,
+        agent: str = AGENT_CURSOR,
+        meta_target: str = "",
+        *,
+        exec_prefix: list[str] | None = None,
     ) -> dict[str, Any]:
         session_name = self._live_or_default_session(project_id, slug, agent, meta_target)
         target = f"{session_name}:0.0"
@@ -1341,7 +1371,7 @@ class ClaudeRegistry:
         pane_command = self._pane_current_command(target) if tmux_alive else ""
         pane_dead = self._pane_is_dead(target) if tmux_alive else False
         agent_process = (
-            self._pane_has_agent_process(target, agent)
+            self._pane_has_agent_process(target, agent, wrapped=bool(exec_prefix))
             if tmux_alive and not pane_dead and self._pane_is_idle_shell(pane_command)
             else False
         )
@@ -1715,7 +1745,11 @@ def make_handler(
             root = pr.get_path(project_id)
             ordered = _task_session_infos(root, slug, meta)
             live = claude_registry.session_status(
-                project_id, slug, agent, meta.tmux_interview_target or ""
+                project_id,
+                slug,
+                agent,
+                meta.tmux_interview_target or "",
+                exec_prefix=meta.exec_prefix,
             )
             context = claude_registry.context_status(root, slug)
             return {
@@ -2591,6 +2625,14 @@ def make_handler(
                     )
                     self._send(st, b, h)
                     return
+                # Optional argv in front of every agent command this task's
+                # pane runs (e.g. a container exec). Creation-only.
+                try:
+                    exec_prefix = validate_exec_prefix(body.get("exec_prefix"))
+                except ValueError as exc:
+                    st, b, h = _json_bytes({"error": str(exc)}, 400)
+                    self._send(st, b, h)
+                    return
                 # The repo to branch from is checked before anything lands on
                 # disk, so a bad pick costs a 400 instead of a half-made task.
                 # A studio never gets a worktree, so it ignores the choice.
@@ -2616,6 +2658,7 @@ def make_handler(
                     agent=raw_agent or AGENT_CURSOR,
                     kind=kind,
                     auto_worktree=False,
+                    exec_prefix=exec_prefix,
                 )
                 if ar_state is not None:
                     ar.write_ar_state(root, meta.slug, ar_state)
@@ -3229,6 +3272,7 @@ def make_handler(
                     slug,
                     meta.agent,
                     meta.tmux_interview_target or "",
+                    exec_prefix=meta.exec_prefix,
                 )
                 target = (meta.tmux_interview_target or live.get("target") or "").strip()
                 if not live.get("agent_running") or not validate_tmux_target(target):
@@ -3676,6 +3720,16 @@ def make_handler(
                 slug = m_meta.group(1)
                 if not _SLUG_RE.match(slug):
                     st, b, h = _json_bytes({"error": "invalid slug"}, 400)
+                    self._send(st, b, h)
+                    return
+                if "exec_prefix" in body:
+                    st, b, h = _json_bytes(
+                        {
+                            "error": "exec_prefix can only be set when the task "
+                            "is created"
+                        },
+                        400,
+                    )
                     self._send(st, b, h)
                     return
                 title = body.get("title")

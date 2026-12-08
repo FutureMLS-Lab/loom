@@ -1334,6 +1334,9 @@ def _ar_spawn_children(
                 kind=ar.KIND_AR,
                 auto_worktree=False,
                 slug=ar.child_slug(parent_slug, idea["title"]),
+                # A studio run through a wrapper (e.g. a container) runs its
+                # papers' agents through the same one.
+                exec_prefix=(parent.exec_prefix if parent else None),
             )
             # A paper gets its own code and manuscript repositories rather than
             # a branch of whatever project spawned it.

@@ -53,7 +53,7 @@ blocks registration: the project is registered either way.
 | Method | URL | Purpose |
 |--------|-----|---------|
 | `GET` | `/api/tasks` | All tasks for the active project |
-| `POST` | `/api/tasks` `{title, general_goal, agent?, kind?, source_repo?}` | Create a task in its own worktree (see [Worktrees](#worktrees)) |
+| `POST` | `/api/tasks` `{title, general_goal, agent?, kind?, source_repo?, exec_prefix?}` | Create a task in its own worktree (see [Worktrees](#worktrees)); `exec_prefix`: see [below](#running-the-agent-through-a-wrapper-exec_prefix) |
 | `GET` | `/api/task-preview?title=&source_repo=` | What creating that task would do — read-only |
 | `GET` | `/api/tasks/<slug>` | Meta + PLAN.md + markdown files + agent summary + worktree statuses |
 | `PUT` | `/api/tasks/<slug>/meta` `{title?, general_goal?, agent?, skills_path?}` | Rename / re-goal / switch agent |
@@ -81,6 +81,66 @@ blocks registration: the project is registered either way.
 
 `/api/tasks/<slug>/interview/{start,stop,paste-prompt}` are aliases kept for
 old clients.
+
+### Running the agent through a wrapper (`exec_prefix`)
+
+`exec_prefix` (optional, creation-only) is a list of strings put in front of
+every agent command Loom runs in that task's pane: start, resume, rotate and
+every restart path. A typical use is running the agent inside a container:
+
+```json
+{"title": "Boxed", "general_goal": "...",
+ "exec_prefix": ["docker", "exec", "-it", "-e", "LOOM_TASK_ID",
+                 "-w", "/abs/project/.RUD/boxed/work", "my-container"]}
+```
+
+The pane then runs `docker exec -it ... my-container agent -f --model ...`.
+Entries are argv, not shell text: each one stays one argument (Loom quotes
+them for the pane). Each must be a non-empty string without NUL, CR or LF, at
+most 64 entries; anything else is a `400` before the task is created.
+`null` or `[]` means no prefix, and such a task's `task.json` carries no
+`exec_prefix` key. `PUT /api/tasks/<slug>/meta` refuses the field: delete and
+recreate the task to change it. A `task.json` whose stored value is invalid
+refuses to start rather than run the agent without its wrapper. Paper tasks a
+Paper Factory studio spawns inherit the studio's prefix, so give a studio the
+`$PWD` form below rather than a fixed `-w` path.
+
+Loom keeps the rest generic, so the wrapper has to provide what the agent
+would otherwise get from the host:
+
+- **Environment.** The pane has `LOOM_TASK_ID=<project id>/<slug>` and Loom's
+  `PATH`; tmux sessions the Paper Factory loop creates also carry `HF_HOME`,
+  `HF_HUB_CACHE`, `HF_DATASETS_CACHE`, `TORCH_HOME` and `PIP_CACHE_DIR`. A
+  container exec does not pass these on; name them in the prefix, e.g.
+  `-e LOOM_TASK_ID` (a name with no value takes it from the pane's
+  environment).
+- **Working directory and paths.** The pane starts in `<task>/work`. Agents
+  key their session transcripts by that directory, and Loom finds sessions,
+  measures context and offers Resume by matching it - so the agent must run
+  in the same absolute path (`-w <task>/work`). The slug comes from the title
+  (`meta.slug` in the response; a taken slug gets a `-2` suffix). To avoid
+  hardcoding it, wrap in a shell that reads the pane's directory:
+  `["sh", "-c", "exec docker exec -it -e LOOM_TASK_ID -w \"$PWD\" my-container \"$@\"", "sh"]`.
+  Prompts name absolute host paths too (the project's `.RUD/`, skill files,
+  Loom's bundled `skills/`), and git worktrees point at their source repo's
+  `.git`; mount those at the same paths.
+- **Session files.** Loom reads transcripts from the host user's
+  `~/.cursor/chats`, `~/.cursor/projects`, `~/.claude/projects` and
+  `~/.codex/sessions`. Mount them as the agent's home directories in the
+  container, or Resume and context budgets will not see the sessions.
+- **Stop hook.** Unless `LOOM_NO_AGENT_HOOKS` is set, `loom web` installs
+  `~/.cursor/hooks.json`, `~/.cursor/hooks/loom-agent-stop.sh` (a `python3`
+  script) and a `Stop` entry in `~/.claude/settings.json` that runs the same
+  script. The script reads its token from `$LOOM_HOME/hook-token` (default
+  `~/.loom/hook-token`) and posts to
+  `http://127.0.0.1:<port>/api/activity/finished`, which accepts loopback
+  callers only. Inside a container it works only with
+  those files at the same paths, `python3` present and the host's network
+  (e.g. `--network host`); otherwise Loom falls back to watching the pane.
+- **Process lifetime.** Stop, rotate and resume kill the pane's process,
+  which is the wrapper. Some runtimes leave a process started with
+  `docker exec` running when its client dies, so the wrapper or container
+  should end the previous agent of the same `LOOM_TASK_ID`.
 
 ### Worktrees
 
