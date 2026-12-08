@@ -1310,6 +1310,14 @@ def _ar_spawn_children(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Turn selected idea cards into paper tasks, one task per idea."""
     parent = read_meta(root, parent_slug)
+    if parent is None:
+        # Papers inherit the studio's exec_prefix. Without a readable
+        # task.json that is unknown, and guessing "none" would start their
+        # agents unwrapped - so spawn nothing.
+        return [], [
+            f"studio {parent_slug!r}: task.json is missing or unreadable; "
+            "no papers spawned"
+        ]
     venue = str(state.get("venue") or ar.DEFAULT_VENUE)
     spawned: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -1334,6 +1342,9 @@ def _ar_spawn_children(
                 kind=ar.KIND_AR,
                 auto_worktree=False,
                 slug=ar.child_slug(parent_slug, idea["title"]),
+                # A studio run through a wrapper (e.g. a container) runs its
+                # papers' agents through the same one.
+                exec_prefix=(parent.exec_prefix if parent else None),
             )
             # A paper gets its own code and manuscript repositories rather than
             # a branch of whatever project spawned it.
