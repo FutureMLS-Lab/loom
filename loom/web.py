@@ -3723,15 +3723,24 @@ def make_handler(
                     self._send(st, b, h)
                     return
                 if "exec_prefix" in body:
-                    st, b, h = _json_bytes(
-                        {
-                            "error": "exec_prefix can only be set when the task "
-                            "is created"
-                        },
-                        400,
-                    )
-                    self._send(st, b, h)
-                    return
+                    # Creation-only. Echoing the current value back (null or
+                    # [] for a task without one) is a no-op; anything else is
+                    # a change and refused.
+                    current = read_meta(root, slug)
+                    stored = current.exec_prefix if current is not None else []
+                    requested = body.get("exec_prefix")
+                    if requested is None:
+                        requested = []
+                    if requested != stored:
+                        st, b, h = _json_bytes(
+                            {
+                                "error": "exec_prefix can only be set when the "
+                                "task is created"
+                            },
+                            400,
+                        )
+                        self._send(st, b, h)
+                        return
                 title = body.get("title")
                 goal = body.get("general_goal")
                 agent_in = body.get("agent")

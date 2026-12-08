@@ -96,14 +96,32 @@ every restart path. A typical use is running the agent inside a container:
 
 The pane then runs `docker exec -it ... my-container agent -f --model ...`.
 Entries are argv, not shell text: each one stays one argument (Loom quotes
-them for the pane). Each must be a non-empty string without NUL, CR or LF, at
-most 64 entries; anything else is a `400` before the task is created.
-`null` or `[]` means no prefix, and such a task's `task.json` carries no
-`exec_prefix` key. `PUT /api/tasks/<slug>/meta` refuses the field: delete and
-recreate the task to change it. A `task.json` whose stored value is invalid
-refuses to start rather than run the agent without its wrapper. Paper tasks a
-Paper Factory studio spawns inherit the studio's prefix, so give a studio the
-`$PWD` form below rather than a fixed `-w` path.
+them for the pane). At most 64 entries, each a non-empty string of at most
+4096 characters without NUL, CR or LF; the first is a bare command name
+(looked up on Loom's `PATH`) or an absolute path. Anything else is a `400`
+before the task is created. `null` or `[]` means no prefix, and such a task's
+`task.json` carries no `exec_prefix` key.
+
+The prefix is returned by `GET /api/tasks` and shows in process listings, so
+keep secrets out of it: forward variables by name (`-e NAME`), not inline
+(`-e NAME=value`).
+
+`PUT /api/tasks/<slug>/meta` cannot change it: a body whose `exec_prefix`
+differs from the stored one is a `400`, while echoing the current value back
+(`null` or `[]` for a task without one) is accepted and changes nothing.
+Delete and recreate the task to change it. A `task.json` whose stored value is
+invalid refuses to start rather than run the agent without its wrapper.
+
+Paper tasks a Paper Factory studio spawns inherit the studio's prefix, so give
+a studio the `$PWD` form below rather than a fixed `-w` path. If the studio's
+`task.json` cannot be read, spawning refuses and reports an error instead of
+creating papers without a prefix.
+
+The prefix covers the agent panes only. Loom's own one-shot helpers still run
+on the host as before, including the studio planning jobs (`claude -p`), the Cursor
+reviewer panel (`agent --print`) and the worktree review button (`claude -p`
+over the task's diff). They read files the wrapped agent wrote, so a container
+set up as described here is a convenience, not a security boundary.
 
 Loom keeps the rest generic, so the wrapper has to provide what the agent
 would otherwise get from the host:

@@ -52,6 +52,9 @@ def test_validate_accepts_a_list_of_strings_and_treats_empty_as_unset() -> None:
     assert validate_exec_prefix(PREFIX) == PREFIX
     assert validate_exec_prefix(None) == []
     assert validate_exec_prefix([]) == []
+    # the wrapper is a bare command name (looked up on PATH) or an absolute path
+    assert validate_exec_prefix(["/usr/bin/docker", "exec", "./x"]) == ["/usr/bin/docker", "exec", "./x"]
+    assert validate_exec_prefix(["docker", "x" * 4096]) == ["docker", "x" * 4096]
 
 
 @pytest.mark.parametrize(
@@ -67,6 +70,9 @@ def test_validate_accepts_a_list_of_strings_and_treats_empty_as_unset() -> None:
         ["docker", "a\rb"],
         ["docker", "\ud800"],  # cannot be encoded for exec
         ["x"] * 65,  # bounded
+        ["docker", "x" * 4097],  # bounded per entry
+        ["./wrap", "exec"],  # relative: resolved by the server, run from the pane's cwd
+        ["bin/docker", "exec"],
     ],
 )
 def test_validate_rejects_anything_else(raw: Any) -> None:
@@ -113,11 +119,11 @@ class Panes:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.sessions: set[str] = set()
-        self.idle = True
         self.launched: list[list[str]] = []
         reg = web.ClaudeRegistry
         monkeypatch.setattr(reg, "_tmux_session_exists", lambda _s, name: name in self.sessions)
-        monkeypatch.setattr(reg, "_pane_current_command", lambda _s, _t: "bash" if self.idle else "docker")
+        # Real tmux reports the pane's shell while the launched command runs.
+        monkeypatch.setattr(reg, "_pane_current_command", lambda _s, _t: "bash")
         monkeypatch.setattr(reg, "_pane_is_dead", lambda _s, _t: False)
         monkeypatch.setattr(reg, "_watch_for_session_id", lambda *a, **k: None)
         monkeypatch.setattr(reg, "_wait_for_claude_ready", lambda *a, **k: None)
@@ -189,6 +195,30 @@ def test_a_corrupt_stored_prefix_refuses_to_start(
     result = web.ClaudeRegistry().start(tmp_path, "p", meta.slug)
     assert result["ok"] is False and "exec_prefix" in result["error"]
     assert panes.launched == []
+
+
+def test_an_unreadable_studio_spawns_no_papers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the studio's task.json Loom cannot know its prefix, so it
+    must not spawn papers that would run unwrapped."""
+    from loom import web_jobs
+    from loom import ar_task as ar
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    studio = create_task(
+        tmp_path, "boxed studio", "g", kind=ar.KIND_AR, auto_worktree=False, exec_prefix=PREFIX
+    )
+    path = task_root(tmp_path, studio.slug) / "task.json"
+    path.write_text(path.read_text(encoding="utf-8")[:-2], encoding="utf-8")
+    assert read_meta(tmp_path, studio.slug) is None
+
+    state = {"venue": "iclr", "ideas": [{"id": "i1", "title": "Idea One"}]}
+    spawned, errors = web_jobs._ar_spawn_children(tmp_path, studio.slug, state, ["i1"])
+    assert spawned == []
+    assert len(errors) == 1 and studio.slug in errors[0] and "task.json" in errors[0]
+    assert sorted(p.name for p in (tmp_path / ".RUD").iterdir() if p.is_dir()) == [studio.slug]
+    assert "child_slug" not in state["ideas"][0]
 
 
 def test_paper_tasks_inherit_their_studios_prefix(
@@ -303,13 +333,26 @@ def test_api_rejects_a_bad_prefix_before_creating_anything(api, bad: Any) -> Non
 
 
 def test_api_prefix_is_creation_only(api) -> None:
+    """PUT refuses any change to the prefix; echoing the current value back
+    (null for a task without one) is accepted and changes nothing."""
     call, root = api
     call("POST", "/api/tasks", {"title": "Boxed", "general_goal": "g", "exec_prefix": PREFIX})
-    status, err = call("PUT", "/api/tasks/boxed/meta", {"exec_prefix": ["other"]})
-    assert status == 400 and "exec_prefix" in err["error"]
+    call("POST", "/api/tasks", {"title": "Plain", "general_goal": "g"})
+    for slug, value in (("boxed", ["other"]), ("boxed", None), ("boxed", []), ("plain", ["docker"])):
+        status, err = call("PUT", f"/api/tasks/{slug}/meta", {"exec_prefix": value, "title": "x"})
+        assert status == 400 and "exec_prefix" in err["error"], (slug, value)
     assert _task_json(root, "boxed")["exec_prefix"] == PREFIX
+    assert _task_json(root, "boxed")["title"] == "Boxed"
+    assert "exec_prefix" not in _task_json(root, "plain")
+
     status, ok = call("PUT", "/api/tasks/boxed/meta", {"title": "Renamed"})
     assert status == 200 and ok["meta"]["exec_prefix"] == PREFIX
+    status, ok = call("PUT", "/api/tasks/boxed/meta", {"title": "Again", "exec_prefix": PREFIX})
+    assert status == 200 and ok["meta"]["exec_prefix"] == PREFIX
+    for value in (None, []):
+        status, ok = call("PUT", "/api/tasks/plain/meta", {"title": "P", "exec_prefix": value})
+        assert status == 200 and "exec_prefix" not in ok["meta"], value
+    assert "exec_prefix" not in _task_json(root, "plain")
 
 
 # --- is the agent running? ----------------------------------------------------

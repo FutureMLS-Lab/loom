@@ -239,6 +239,7 @@ def _upgrade_legacy_model(model: str, agent: str = AGENT_CLAUDE) -> str:
 # with ``["docker", "exec", "-it", "-w", "<dir>", "<container>"]``. The prefix
 # is argv, never shell text: each entry stays one argument.
 EXEC_PREFIX_MAX_ITEMS = 64
+EXEC_PREFIX_MAX_ENTRY = 4096
 
 
 def validate_exec_prefix(raw: Any) -> list[str]:
@@ -247,7 +248,10 @@ def validate_exec_prefix(raw: Any) -> list[str]:
     ``None`` and ``[]`` mean "no prefix". Anything else must be a list of
     non-empty strings without NUL, CR or LF - characters that cannot survive
     the trip through argv and a tmux pane command intact - that encode for
-    exec.
+    exec, each at most ``EXEC_PREFIX_MAX_ENTRY`` characters. The first entry
+    must be a bare command name or an absolute path: Loom resolves it on its
+    own PATH, but the pane runs it from the task's directory, where a
+    relative path could name a different file.
     """
     if raw is None:
         return []
@@ -264,6 +268,14 @@ def validate_exec_prefix(raw: Any) -> list[str]:
             item.encode()
         except UnicodeEncodeError:
             raise ValueError("exec_prefix entries must be valid text") from None
+        if len(item) > EXEC_PREFIX_MAX_ENTRY:
+            raise ValueError(
+                f"exec_prefix entries have at most {EXEC_PREFIX_MAX_ENTRY} characters"
+            )
+    if raw and "/" in raw[0] and not raw[0].startswith("/"):
+        raise ValueError(
+            "exec_prefix must start with a command name or an absolute path"
+        )
     return list(raw)
 
 

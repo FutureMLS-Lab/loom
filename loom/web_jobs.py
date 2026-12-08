@@ -1310,6 +1310,14 @@ def _ar_spawn_children(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Turn selected idea cards into paper tasks, one task per idea."""
     parent = read_meta(root, parent_slug)
+    if parent is None:
+        # Papers inherit the studio's exec_prefix. Without a readable
+        # task.json that is unknown, and guessing "none" would start their
+        # agents unwrapped - so spawn nothing.
+        return [], [
+            f"studio {parent_slug!r}: task.json is missing or unreadable; "
+            "no papers spawned"
+        ]
     venue = str(state.get("venue") or ar.DEFAULT_VENUE)
     spawned: list[dict[str, Any]] = []
     errors: list[str] = []
